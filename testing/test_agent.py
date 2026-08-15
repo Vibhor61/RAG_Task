@@ -30,10 +30,10 @@ from agent.builder import (
 
 @pytest.fixture(autouse=True)
 def cooldown_after_test():
-    """Wait 60 seconds after each test to allow Groq rolling TPM limit to fully reset."""
+    """Wait 90 seconds after each test to allow Groq rolling TPM limit to fully reset."""
     yield
-    print("\n[Cooldown] Sleeping 60s for Groq TPM limit reset...")
-    time.sleep(60)
+    print("\n[Cooldown] Sleeping 90s for Groq TPM limit reset...")
+    time.sleep(90)
 
 
 def _run_single_query(graph, query: str, thread_id: str):
@@ -207,6 +207,9 @@ def test_agent_conversation_memory_followup():
     graph = build_graph()
     # First turn to set context
     _run_single_query(graph, "What is the cheapest way to buy an iPhone 16?", "test_memory_thread")
+    # Wait 90s cooldown before turn 2 to respect Groq free tier TPM
+    print("\n[Cooldown] Sleeping 90s between multi-turn queries for Groq TPM limit reset...")
+    time.sleep(90)
     # Second turn with follow-up
     res = _run_single_query(graph, "What if I use my HDFC Millennia card instead?", "test_memory_thread")
     assert res["final_message"] != ""
@@ -281,8 +284,8 @@ def main():
         print(f"Tools Used: {', '.join(set(res['tool_calls'])) if res['tool_calls'] else 'None'}")
         print(f"Agent Response:\n{res['final_message']}\n")
         if i < len(test_cases):
-            print("Waiting 60s cooldown before next test...")
-            time.sleep(60)
+            print("Waiting 90s cooldown before next test...")
+            time.sleep(90)
 
     print("=" * 70)
     print("ALL AGENT TESTS COMPLETED".center(70))

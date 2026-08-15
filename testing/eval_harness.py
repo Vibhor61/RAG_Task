@@ -9,6 +9,7 @@ Reports & Evaluates:
 
 import os
 import sys
+import time
 import logging
 import pytest
 from dotenv import load_dotenv
@@ -16,6 +17,14 @@ from langchain_core.messages import HumanMessage
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 load_dotenv()
+
+from telemetry.tracing import (
+    flush_phoenix_tracing,
+    get_tracer,
+    setup_phoenix_tracing,
+)
+
+setup_phoenix_tracing()
 
 from agent.builder import build_graph
 from tools.entity_grounding import entity_grounding
@@ -129,57 +138,77 @@ def run_eval():
     accuracy_scores = []
     hallucination_count = 0
     total_samples = len(LABELED_DATASET)
+    tracer = get_tracer("testing.eval_harness")
 
-    for sample in LABELED_DATASET:
+    for idx, sample in enumerate(LABELED_DATASET, 1):
         sample_id = sample["id"]
         query = sample["query"]
 
         print(f"\n[{sample_id}] Query: {query}")
         print("-" * 80)
 
-        ground_res = entity_grounding(query)
-        grounded_id = (
-            ground_res["product"]["product_id"]
-            if ground_res.get("status") == "grounded"
-            else None
-        )
+        with tracer.start_as_current_span("eval_sample") as span:
+            span.set_attribute("eval.sample_id", sample_id)
+            span.set_attribute("input.value", query)
 
-        retrieval_pass = evaluate_retrieval(grounded_id, sample.get("expected_grounded_id"))
-        retrieval_scores.append(1 if retrieval_pass else 0)
+            with tracer.start_as_current_span("eval_retrieval_check"):
+                ground_res = entity_grounding(query)
+                grounded_id = (
+                    ground_res["product"]["product_id"]
+                    if ground_res.get("status") == "grounded"
+                    else None
+                )
 
-        status = "PASS" if retrieval_pass else "FAIL"
-        print(f"  Retrieval: {status}")
-        print(f"    Got: {grounded_id}, Expected: {sample.get('expected_grounded_id')}")
+            retrieval_pass = evaluate_retrieval(grounded_id, sample.get("expected_grounded_id"))
+            retrieval_scores.append(1 if retrieval_pass else 0)
+            span.set_attribute("eval.retrieval_pass", retrieval_pass)
+            span.set_attribute("eval.grounded_id", grounded_id or "")
+            span.set_attribute("eval.expected_grounded_id", sample.get("expected_grounded_id") or "")
 
-        config = {"configurable": {"thread_id": f"eval_{sample_id}"}}
-        input_state = {"messages": [HumanMessage(content=query)]}
+            status = "PASS" if retrieval_pass else "FAIL"
+            print(f"  Retrieval: {status}")
+            print(f"    Got: {grounded_id}, Expected: {sample.get('expected_grounded_id')}")
 
-        try:
-            events = list(graph.stream(input_state, config, stream_mode="values"))
-            last_message = events[-1]["messages"][-1]
-            answer_text = getattr(last_message, "content", "")
+            config = {"configurable": {"thread_id": f"eval_{sample_id}"}}
+            input_state = {"messages": [HumanMessage(content=query)]}
 
-            short_ans = answer_text[:120].replace('\n', ' ')
-            print(f"  Agent Response: {short_ans}...")
+            try:
+                with tracer.start_as_current_span("eval_agent_run"):
+                    events = list(graph.stream(input_state, config, stream_mode="values"))
+                last_message = events[-1]["messages"][-1]
+                answer_text = getattr(last_message, "content", "")
 
-            accuracy_pass = evaluate_accuracy(
-                answer_text,
-                sample.get("expected_min_effective_price"),
-                sample.get("expected_best_deal_id"),
-                sample.get("should_abstain", False),
-            )
-            accuracy_scores.append(1 if accuracy_pass else 0)
+                short_ans = answer_text[:120].replace('\n', ' ')
+                print(f"  Agent Response: {short_ans}...")
 
-            status = "PASS" if accuracy_pass else "FAIL"
-            print(f"  Accuracy: {status}")
+                accuracy_pass = evaluate_accuracy(
+                    answer_text,
+                    sample.get("expected_min_effective_price"),
+                    sample.get("expected_best_deal_id"),
+                    sample.get("should_abstain", False),
+                )
+                accuracy_scores.append(1 if accuracy_pass else 0)
+                span.set_attribute("eval.accuracy_pass", accuracy_pass)
+                span.set_attribute("output.value", answer_text)
 
-            if check_hallucination(answer_text, sample.get("should_abstain", False)):
-                hallucination_count += 1
-                print("  Hallucination: YES (price output on ungrounded query)")
+                status = "PASS" if accuracy_pass else "FAIL"
+                print(f"  Accuracy: {status}")
 
-        except Exception as e:
-            print(f"  Execution Error: {e}")
-            accuracy_scores.append(0)
+                if check_hallucination(answer_text, sample.get("should_abstain", False)):
+                    hallucination_count += 1
+                    span.set_attribute("eval.hallucination", True)
+                    print("  Hallucination: YES (price output on ungrounded query)")
+                else:
+                    span.set_attribute("eval.hallucination", False)
+
+            except Exception as e:
+                span.record_exception(e)
+                print(f"  Execution Error: {e}")
+                accuracy_scores.append(0)
+
+        if idx < total_samples:
+            print(f"\n[Cooldown] Waiting 90s for Groq TPM rate limit window to fully reset...")
+            time.sleep(90)
 
     print("\n" + "=" * 80)
     print("EVALUATION RESULTS".center(80))
@@ -194,6 +223,7 @@ def run_eval():
     print(f"Answer Accuracy: {accuracy_score:.1f}% ({sum(accuracy_scores)}/{total_samples})")
     print(f"Hallucination Rate: {hallucination_rate:.1f}% ({hallucination_count}/{total_samples})")
     print("=" * 80 + "\n")
+    flush_phoenix_tracing()
 
     return {
         "total_samples": total_samples,
